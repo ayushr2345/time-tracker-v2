@@ -1,12 +1,17 @@
 #!/bin/bash
 set -euo pipefail
 
+# Helper for timestamping early messages before global log redirection starts
+log() {
+    printf '[%(%Y-%m-%d %H:%M:%S)T] %s\n' -1 "$*"
+}
+
 # ==========================================
 # 1. LOAD & VALIDATE CONFIG
 # ==========================================
 CONFIG_FILE="${1:-}"
 if [[ -z "$CONFIG_FILE" || ! -f "$CONFIG_FILE" ]]; then
-    echo "Usage: $0 /path/to/app.conf" >&2
+    log "Usage: $0 /path/to/app.conf" >&2
     exit 1
 fi
 
@@ -19,7 +24,7 @@ set +a
 
 for var in PROJECT_DIR SCRIPT_DIR LOG_DIR MONGO_DATA_DIR BACKUP_DATA_DIR; do
     if [[ -z "${!var:-}" ]]; then
-        echo "Missing required config variable: $var" >&2
+        log "Missing required config variable: $var" >&2
         exit 1
     fi
 done
@@ -49,15 +54,20 @@ exec 9>"$LOCK_FILE"
 flock -n 9 || exit 0
 
 if ! cd "$PROJECT_DIR"; then
-    echo "$(date -Iseconds): ERROR: Project directory not found: $PROJECT_DIR" >> "$LOG_FILE"
+    log "ERROR: Project directory not found: $PROJECT_DIR" >> "$LOG_FILE"
     exit 1
 fi
 
 # ==========================================
 # 3. CHECK FOR UPDATES
 # ==========================================
-if ! git fetch origin "$BRANCH" 2>> "$LOG_FILE"; then
-    echo "$(date -Iseconds): ERROR: git fetch failed for $APP_NAME." >> "$LOG_FILE"
+if ! FETCH_OUT="$(git fetch origin "$BRANCH" 2>&1)"; then
+    log "ERROR: git fetch failed for $APP_NAME." >> "$LOG_FILE"
+    if [[ -n "$FETCH_OUT" ]]; then
+        while IFS= read -r line || [[ -n "$line" ]]; do
+            log "$line" >> "$LOG_FILE"
+        done <<< "$FETCH_OUT"
+    fi
     exit 1
 fi
 
@@ -68,44 +78,52 @@ if [[ "$LOCAL_COMMIT" == "$REMOTE_COMMIT" ]]; then
     exit 0
 fi
 
-# From here on, log all output for this deploy run
-exec >> "$LOG_FILE" 2>&1
+# From here on, automatically timestamp every line of stdout and stderr
+exec > >(
+    while IFS= read -r line || [[ -n "$line" ]]; do
+        printf '[%(%Y-%m-%d %H:%M:%S)T] %s\n' -1 "$line"
+    done >> "$LOG_FILE"
+) 2>&1
 
 echo "========================================"
-echo "$(date -Iseconds): New update detected! Pulling $REMOTE_COMMIT..."
+echo "New update detected! Pulling $REMOTE_COMMIT..."
 
 if ! git pull --ff-only origin "$BRANCH"; then
-    echo "$(date -Iseconds): ERROR: git pull --ff-only failed. Manual intervention needed."
+    echo "ERROR: git pull --ff-only failed. Manual intervention needed."
     exit 1
 fi
 
 # ==========================================
 # 4. PRE-DEPLOYMENT SAFETY TESTS & DEPLOY
 # ==========================================
-echo "$(date -Iseconds): Installing dependencies and running safety tests..."
+echo "Starting pre-deployment checks..."
 
-if npm ci \
-    && npm run build --workspace=@time-tracker/shared \
-    && npm run test --workspace=frontend; then
-    echo "$(date -Iseconds): Tests PASSED. Building updated images..."
+if echo "Running npm ci..." && npm ci \
+    && echo "Building @time-tracker/shared..." && npm run build --workspace=@time-tracker/shared \
+    && echo "Running frontend tests..." && npm run test --workspace=frontend; then
+    echo "Tests PASSED."
 
-    if docker compose --env-file "$CONFIG_FILE" -f "$COMPOSE_FILE" build \
+    if echo "Building updated Docker images..." \
+        && docker compose --env-file "$CONFIG_FILE" -f "$COMPOSE_FILE" build \
+        && echo "Starting updated containers..." \
         && docker compose --env-file "$CONFIG_FILE" -f "$COMPOSE_FILE" up -d --remove-orphans; then
+        echo "Pruning old Docker images and build cache..."
         docker image prune -f
         docker builder prune -f --keep-storage="$DOCKER_CACHE_KEEP"
 
         # Update the runner script only after a clean deploy
         if [[ -f "$PROJECT_DIR/scripts/deploy.sh" ]]; then
+            echo "Updating runner script at $SCRIPT_DIR/deploy.sh..."
             install -m 755 "$PROJECT_DIR/scripts/deploy.sh" "$SCRIPT_DIR/deploy.sh"
         fi
 
-        echo "$(date -Iseconds): Deployment successful."
+        echo "Deployment successful."
     else
-        echo "$(date -Iseconds): ERROR: Docker build or container startup failed."
+        echo "ERROR: Docker build or container startup failed."
         exit 1
     fi
 else
-    echo "$(date -Iseconds): Tests or build FAILED. Deployment aborted; running containers were NOT modified."
+    echo "Tests or build FAILED. Deployment aborted; running containers were NOT modified."
     exit 1
 fi
 
