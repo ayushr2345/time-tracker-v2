@@ -31,7 +31,7 @@ The project is built to be practical and resilient:
 - add past sessions manually when you forget to start the timer
 - organize activities and review historical entries
 - visualize intensity with a GitHub-style contribution heatmap
-- run locally or self-host it with Docker
+- run locally or self-host it with Docker and automated deployments
 
 ## Key Features
 
@@ -41,8 +41,9 @@ The project is built to be practical and resilient:
 - Historical activity log views with delete/edit workflows
 - Intensity-based heatmap visualization for recurring patterns
 - Shared TypeScript models and constants across frontend, backend, and tooling
-- Docker-based development and production environments
-- Automated backup and restore workflow for MongoDB
+- Hardened Docker development and production environments (MongoDB 8, healthchecks, localhost DB binding, and WiredTiger cache limits)
+- Automated daily MongoDB backups with failure cleanup and configurable retention pruning
+- Config-driven continuous deployment script (`scripts/deploy.sh`) with cron overlap locking and pre-deploy test gating
 
 ## Architecture
 
@@ -58,7 +59,7 @@ This repository is organized as a TypeScript monorepo:
 - [TypeScript](https://www.typescriptlang.org/)
 - [Tailwind CSS](https://tailwindcss.com/)
 - [Express.js](https://expressjs.com/)
-- [MongoDB](https://www.mongodb.com/) with [Mongoose](https://mongoosejs.com/)
+- [MongoDB 8](https://www.mongodb.com/) with [Mongoose](https://mongoosejs.com/)
 - [Docker](https://www.docker.com/) and [Docker Compose](https://docs.docker.com/compose/)
 - [Vitest](https://vitest.dev/) and [React Testing Library](https://testing-library.com/docs/react-testing-library/intro/)
 - [ESLint](https://eslint.org/) and [Prettier](https://prettier.io/)
@@ -72,12 +73,12 @@ Make sure the following are available on your machine:
 - Node.js 24 LTS
 - npm 10+
 - Docker and Docker Compose
-- MongoDB (for native local development)
+- MongoDB 8 (for native local development; host CPU must expose AVX instructions if running inside a VM)
 
 ### 1. Clone the repository
 
 ```bash
-git clone https://github.com/ayushr2345/time-tracker-v2.git
+git clone [https://github.com/ayushr2345/time-tracker-v2.git](https://github.com/ayushr2345/time-tracker-v2.git)
 cd time-tracker-v2
 ```
 
@@ -93,11 +94,12 @@ npm install
 cp .env.example .env
 ```
 
-The example file includes the default ports used by the app:
+Default ports and addresses:
 
-- backend: 5050
-- frontend: 5051
-- MongoDB: 27017
+- backend: `5050`
+- frontend: `5051`
+- MongoDB (production): `127.0.0.1:27017` (localhost-only by default; use an SSH tunnel for MongoDB Compass)
+- MongoDB (Docker dev): `127.0.0.1:27018`
 
 ### Option A: Run locally
 
@@ -120,15 +122,88 @@ Then open the app in your browser at:
 docker compose -f docker-compose.dev.yml up -d --build
 ```
 
-This spins up the full stack with a seeded development database.
+This spins up the full stack with hot reloading, a healthcheck-gated MongoDB 8 instance seeded from `./seed`, and isolated dev backups saved under `./backups/dev` (retained for 7 days by default).
 
-### Option C: Run with Docker for production
+### Option C: Run with Docker for production (Self-Hosted)
 
-```bash
-docker compose -f docker-compose.prod.yml up -d --build
+Production deployments use an external `.conf` file passed to both `docker compose --env-file` and `scripts/deploy.sh`, keeping host paths and secrets outside the Git repository.
+
+#### Recommended Server Directory Layout
+
+```text
+/opt/apps/time-tracker-v2/          # Git repository
+/opt/deploy/time-tracker/           # Runner script (deploy.sh) & app.conf
+/srv/appdata/time-tracker/mongo/    # Persistent MongoDB data directory
+/srv/appdata/time-tracker/backups/  # Daily compressed (.gz) MongoDB dumps
+/var/log/apps/time-tracker/         # Deployment logs (deploy.log)
 ```
 
-This is intended for a self-hosted deployment environment with persistent storage and automated backup behavior.
+Create the directories and assign ownership to your deploy user (keeping `/var/log` owned by `root`):
+
+```bash
+sudo mkdir -p /opt/apps /opt/deploy/time-tracker /var/log/apps/time-tracker /srv/appdata/time-tracker/mongo /srv/appdata/time-tracker/backups
+sudo chown -R "$USER:$USER" /opt/apps /opt/deploy /var/log/apps /srv/appdata/time-tracker
+```
+
+#### Create `/opt/deploy/time-tracker/app.conf`
+
+```ini
+# Paths
+PROJECT_DIR=/opt/apps/time-tracker-v2
+SCRIPT_DIR=/opt/deploy/time-tracker
+LOG_DIR=/var/log/apps/time-tracker
+MONGO_DATA_DIR=/srv/appdata/time-tracker/mongo
+BACKUP_DATA_DIR=/srv/appdata/time-tracker/backups
+
+# Git & Compose
+BRANCH=master
+COMPOSE_FILE=docker-compose.prod.yml
+
+# App & Container Settings
+BACKEND_PORT=5050
+FRONTEND_PORT=5051
+VITE_API_BASE_URL=/api
+MONGO_BIND_IP=127.0.0.1
+BACKUP_RETENTION_DAYS=14
+DOCKER_CACHE_KEEP=2GB
+```
+
+> **Note on `VITE_API_BASE_URL`:** Vite bakes this value into the production frontend bundle at build time. Do not leave it empty—if blank, `vite.config.ts` falls back to `http://localhost:5050/api`. Use `/api` when Nginx or a reverse proxy forwards `/api` to the backend, or `http://<SERVER_IP>:5050/api` for direct IP access. Rebuild the `frontend` image whenever this value changes.
+
+#### Initial Production Launch
+
+```bash
+cd /opt/apps/time-tracker-v2
+docker compose --env-file /opt/deploy/time-tracker/app.conf -f docker-compose.prod.yml up -d --build
+```
+
+#### Automated Deployments & Log Rotation
+
+Install the config-driven deployment runner into the app's deploy directory:
+
+```bash
+install -m 755 /opt/apps/time-tracker-v2/scripts/deploy.sh /opt/deploy/time-tracker/deploy.sh
+```
+
+Schedule it via `crontab -e` to check for new commits on `master`, run `npm ci`, build `@time-tracker/shared`, pass frontend unit tests, rebuild changed images without stopping MongoDB, prune old images/build cache, and self-update the runner script on success:
+
+```cron
+*/2 * * * * /opt/deploy/time-tracker/deploy.sh /opt/deploy/time-tracker/app.conf
+```
+
+Add `/etc/logrotate.d/apps` to rotate logs across all apps under `/var/log/apps/`:
+
+```text
+/var/log/apps/*/*.log {
+    su <your-user> <your-user>
+    weekly
+    rotate 4
+    compress
+    missingok
+    notifempty
+    copytruncate
+}
+```
 
 ## Usage
 
@@ -167,7 +242,7 @@ backend/        Express API and MongoDB integration
 frontend/       React application and UI components
 shared/         Shared TypeScript models and constants
 seed/           Database seed assets
-scripts/        Deployment and operational helpers
+scripts/        Config-driven deployment and operational helpers
 ```
 
 ## Roadmap
