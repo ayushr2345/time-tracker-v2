@@ -20,7 +20,9 @@ services:
       - MONGO_URI=mongodb://mongo:27017/time-tracker
       - BACKEND_PORT=${BACKEND_PORT:-5050}
     depends_on:
-      - mongo
+      # Waits until MongoDB actually passes its healthcheck before starting Express
+      mongo:
+        condition: service_healthy
     restart: unless-stopped
 
   # ==========================================
@@ -46,45 +48,67 @@ services:
     restart: unless-stopped
 
   # ==========================================
-  # 3. PRODUCTION DATABASE 
+  # 3. PRODUCTION DATABASE
   # ==========================================
   mongo:
-    image: mongo:latest
+    # Pinned to major version 8 to avoid unexpected breaking upgrades on future pulls
+    image: mongo:8
     container_name: time-tracker-mongo
+    # Caps MongoDB's WiredTiger cache to 0.5 GB so it fits comfortably on a 4 GB RAM VM
+    command: ["mongod", "--wiredTigerCacheSizeGB", "0.5"]
     ports:
-      # Exposed strictly for direct database management (e.g., via MongoDB Compass)
-      - "27017:27017"
+      # Exposed strictly on localhost (127.0.0.1) for direct database management
+      # (e.g., via MongoDB Compass over an SSH tunnel), preventing unauthenticated LAN exposure
+      - "${MONGO_BIND_IP:-127.0.0.1}:27017:27017"
     volumes:
-      # The production database lives here. 
-      # Completely physically isolated from the 'dev_mongo_data' volume.
-      - mongo_data:/data/db
+      # The production database lives directly on the host path defined in your .conf file.
+      # Completely physically isolated from the 'dev_mongo_data' volume and survives volume prunes.
+      - "${MONGO_DATA_DIR:?MONGO_DATA_DIR must be set}:/data/db"
+    # Verifies MongoDB is accepting connections before dependent services start
+    healthcheck:
+      test: ["CMD", "mongosh", "--quiet", "--eval", "db.adminCommand('ping').ok"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 20s
     restart: unless-stopped
 
   # ==========================================
   # 4. PRODUCTION AUTOMATED BACKUPS
   # ==========================================
   mongo-backup:
-    image: mongo:latest
+    image: mongo:8
     container_name: time-tracker-backup
     depends_on:
-      - mongo
+      # Prevents the first mongodump on boot from failing while MongoDB is still initializing
+      mongo:
+        condition: service_healthy
+    environment:
+      # Number of days to retain compressed backup archives before automatic cleanup
+      - BACKUP_RETENTION_DAYS=${BACKUP_RETENTION_DAYS:-14}
     volumes:
-      # Maps the container's backup folder directly to your physical hard drive
-      
+      # Maps the container's backup folder directly to your physical hard drive (set in .conf)
       # Ensures you don't lose your data if the Docker volumes are accidentally purged
-      - ./backups:/backups
-    entrypoint: >
-      /bin/bash -c "
+      - "${BACKUP_DATA_DIR:?BACKUP_DATA_DIR must be set}:/backups"
+    # Uses a literal YAML block (|) so newlines and bash comments stay intact
+    entrypoint:
+      - /bin/bash
+      - -c
+      - |
         while true; do
-          echo 'Starting daily MongoDB production backup...';
+          FILE="/backups/backup-$$(date +%Y-%m-%d_%H-%M).gz"
+          echo "$$(date -Iseconds): Starting daily MongoDB production backup..."
           # Dumps a timestamped, gzip-compressed snapshot of the database
-          mongodump --uri='mongodb://mongo:27017/time-tracker' --archive=/backups/backup-$$(date +%Y-%m-%d_%H-%M).gz --gzip;
-          echo 'Backup complete. Sleeping for 24 hours.';
-          sleep 86400; # 24 hours in seconds
+          if mongodump --uri="mongodb://mongo:27017/time-tracker" --archive="$$FILE" --gzip; then
+            echo "$$(date -Iseconds): Backup complete. Pruning backups older than $$BACKUP_RETENTION_DAYS days..."
+            # Deletes old archives so backups do not gradually fill the VM disk
+            find /backups -type f -name "backup-*.gz" -mtime +"$$BACKUP_RETENTION_DAYS" -delete
+          else
+            # Removes partial/corrupt archives if mongodump fails
+            echo "$$(date -Iseconds): Backup FAILED!" >&2
+            rm -f "$$FILE"
+          fi
+          echo "$$(date -Iseconds): Sleeping for 24 hours."
+          sleep 86400 # 24 hours in seconds
         done
-      "
     restart: unless-stopped
-
-# Declares the persistent volume for production
-volumes:
-  mongo_data:
