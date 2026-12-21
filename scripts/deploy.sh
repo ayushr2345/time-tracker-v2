@@ -1,87 +1,112 @@
 #!/bin/bash
+set -euo pipefail
 
 # ==========================================
-# 1. CONFIGURATION
+# 1. LOAD & VALIDATE CONFIG
 # ==========================================
-# Change this to the exact path where your repository lives on the server
-PROJECT_PARENT="/home/ayushr2345/apps/TimeTracker"
-PROJECT_NAME="time-tracker-v2"
-PROJECT_DIR="/home/ayushr2345/apps/TimeTracker/$PROJECT_NAME"
-BRANCH="master"
+CONFIG_FILE="${1:-}"
+if [[ -z "$CONFIG_FILE" || ! -f "$CONFIG_FILE" ]]; then
+    echo "Usage: $0 /path/to/app.conf" >&2
+    exit 1
+fi
 
-# Fix for Cron: Cron runs with a very limited environment. 
-# This ensures it can find 'npm', 'node', and 'docker'.
-export PATH=$PATH:/usr/local/bin:/usr/bin:/bin:/snap/bin
-# If you use NVM for node, uncomment the next two lines:
+CONFIG_FILE="$(realpath "$CONFIG_FILE")"
+
+set -a
+# shellcheck source=/dev/null
+source "$CONFIG_FILE"
+set +a
+
+for var in PROJECT_DIR SCRIPT_DIR LOG_DIR MONGO_DATA_DIR BACKUP_DATA_DIR; do
+    if [[ -z "${!var:-}" ]]; then
+        echo "Missing required config variable: $var" >&2
+        exit 1
+    fi
+done
+
+BRANCH="${BRANCH:-master}"
+COMPOSE_FILE="${COMPOSE_FILE:-docker-compose.prod.yml}"
+DOCKER_CACHE_KEEP="${DOCKER_CACHE_KEEP:-2GB}"
+APP_NAME="$(basename "$PROJECT_DIR")"
+LOG_FILE="$LOG_DIR/deploy.log"
+LOCK_FILE="/tmp/deploy-${APP_NAME}.lock"
+
+mkdir -p "$LOG_DIR" "$SCRIPT_DIR" "$MONGO_DATA_DIR" "$BACKUP_DATA_DIR"
+
+# ==========================================
+# 2. CRON ENVIRONMENT & OVERLAP LOCK
+# ==========================================
+export PATH="$PATH:/usr/local/bin:/usr/bin:/bin:/snap/bin"
 export NVM_DIR="$HOME/.nvm"
-[ -s "$NVM_DIR/nvm.sh" ] && \. "$NVM_DIR/nvm.sh"
+if [[ -s "$NVM_DIR/nvm.sh" ]]; then
+    set +u
+    # shellcheck source=/dev/null
+    \. "$NVM_DIR/nvm.sh"
+    set -u
+fi
 
-cd $PROJECT_DIR || { echo "Directory not found! Exiting."; exit 1; }
+exec 9>"$LOCK_FILE"
+flock -n 9 || exit 0
+
+if ! cd "$PROJECT_DIR"; then
+    echo "$(date -Iseconds): ERROR: Project directory not found: $PROJECT_DIR" >> "$LOG_FILE"
+    exit 1
+fi
 
 # ==========================================
-# 2. CHECK FOR UPDATES
+# 3. CHECK FOR UPDATES
 # ==========================================
-# Fetch the latest metadata from GitHub silently
-git fetch origin $BRANCH
+if ! git fetch origin "$BRANCH" 2>> "$LOG_FILE"; then
+    echo "$(date -Iseconds): ERROR: git fetch failed for $APP_NAME." >> "$LOG_FILE"
+    exit 1
+fi
 
-# Compare local and remote commits
-LOCAL_COMMIT=$(git rev-parse HEAD)
-REMOTE_COMMIT=$(git rev-parse origin/$BRANCH)
+LOCAL_COMMIT="$(git rev-parse HEAD)"
+REMOTE_COMMIT="$(git rev-parse "origin/$BRANCH")"
 
-if [ "$LOCAL_COMMIT" = "$REMOTE_COMMIT" ]; then
-    # No changes. Exit silently to keep logs clean.
+if [[ "$LOCAL_COMMIT" == "$REMOTE_COMMIT" ]]; then
     exit 0
 fi
 
+# From here on, log all output for this deploy run
+exec >> "$LOG_FILE" 2>&1
+
 echo "========================================"
-echo "$(date): New update detected! Pulling commit $REMOTE_COMMIT..."
+echo "$(date -Iseconds): New update detected! Pulling $REMOTE_COMMIT..."
 
-# Pull the new code
-git pull origin $BRANCH
-
-# ==========================================
-# 3. PRE-DEPLOYMENT SAFETY TESTS
-# ==========================================
-echo "$(date): Running safety tests..."
-
-# Install dependencies strictly following package-lock.json
-npm ci
-
-# Build the shared workspace (Vitest needs this to resolve imports)
-npm run build --workspace=@time-tracker/shared
-
-# Run the frontend unit tests
-npm run test --workspace=frontend
-
-# Capture the exact exit code of the test command (0 = Pass, 1 = Fail)
-TEST_STATUS=$?
-
-# ==========================================
-# 4. THE GATEKEEPER LOGIC
-# ==========================================
-if [ $TEST_STATUS -eq 0 ]; then
-    echo "$(date): ✅ Tests PASSED! Proceeding with deployment..."
-    
-    # 1. Spin down existing containers cleanly (prevents [yN] prompts)
-    docker compose -f docker-compose.prod.yml down
-    
-    # 2. Rebuild and spin up the new containers
-    docker compose -f docker-compose.prod.yml up -d --build
-    
-    # 3. Clean up old dangling images to save disk space
-    docker image prune -f
-    
-    echo "$(date): 🚀 Deployment successful."
-else
-    echo "$(date): ❌ Tests FAILED! Deployment aborted."
-    echo "The running Docker containers were NOT updated. Your app is still live on the previous stable version."
+if ! git pull --ff-only origin "$BRANCH"; then
+    echo "$(date -Iseconds): ERROR: git pull --ff-only failed. Manual intervention needed."
+    exit 1
 fi
 
 # ==========================================
-# 5. AUTO-UPDATE THE RUNNER
+# 4. PRE-DEPLOYMENT SAFETY TESTS & DEPLOY
 # ==========================================
-# (Make sure there are no spaces in the file paths here!)
-cp $PROJECT_DIR/scripts/deploy.sh $PROJECT_PARENT/deploy.sh
-chmod +x $PROJECT_PARENT/deploy.sh
+echo "$(date -Iseconds): Installing dependencies and running safety tests..."
+
+if npm ci \
+    && npm run build --workspace=@time-tracker/shared \
+    && npm run test --workspace=frontend; then
+    echo "$(date -Iseconds): Tests PASSED. Building updated images..."
+
+    if docker compose --env-file "$CONFIG_FILE" -f "$COMPOSE_FILE" build \
+        && docker compose --env-file "$CONFIG_FILE" -f "$COMPOSE_FILE" up -d --remove-orphans; then
+        docker image prune -f
+        docker builder prune -f --keep-storage="$DOCKER_CACHE_KEEP"
+
+        # Update the runner script only after a clean deploy
+        if [[ -f "$PROJECT_DIR/scripts/deploy.sh" ]]; then
+            install -m 755 "$PROJECT_DIR/scripts/deploy.sh" "$SCRIPT_DIR/deploy.sh"
+        fi
+
+        echo "$(date -Iseconds): Deployment successful."
+    else
+        echo "$(date -Iseconds): ERROR: Docker build or container startup failed."
+        exit 1
+    fi
+else
+    echo "$(date -Iseconds): Tests or build FAILED. Deployment aborted; running containers were NOT modified."
+    exit 1
+fi
 
 echo "========================================"

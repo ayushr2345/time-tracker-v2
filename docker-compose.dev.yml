@@ -21,7 +21,9 @@ services:
       - MONGO_URI=mongodb://dev-mongo:27017/time-tracker
       - BACKEND_PORT=${BACKEND_PORT:-5050}
     depends_on:
-      - dev-mongo
+      # Waits until dev-mongo passes its healthcheck before starting the dev server
+      dev-mongo:
+        condition: service_healthy
     volumes:
       # Mounts your live code into the container for instant hot-reloading via nodemon
       - ./backend:/app/backend
@@ -56,11 +58,15 @@ services:
   # 3. DATABASE SERVICE (MongoDB)
   # ==========================================
   dev-mongo:
-    image: mongo:latest
+    # Pinned to major version 8 to stay aligned with production
+    image: mongo:8
     container_name: dev-time-tracker-mongo
+    # Caps WiredTiger cache to 0.5 GB to keep local RAM usage low
+    command: ["mongod", "--wiredTigerCacheSizeGB", "0.5"]
     ports:
-      # Mapped to 27018 on the host machine to avoid clashing with a local standard MongoDB instance
-      - "27018:27017"
+      # Mapped to 27018 on localhost (127.0.0.1) to avoid clashing with a local standard
+      # MongoDB instance and keep the unauthenticated dev DB off your local network
+      - "${DEV_MONGO_BIND_IP:-127.0.0.1}:${DEV_MONGO_PORT:-27018}:27017"
     volumes:
       # Stores the database securely inside a persistent Docker volume
       - dev_mongo_data:/data/db
@@ -68,29 +74,53 @@ services:
       - ./seed:/seed-data:ro
       # Automatically executes the bash script on first boot to seed the database with test data
       - ./seed/init-backup.sh:/docker-entrypoint-initdb.d/init-backup.sh:ro
+    # Verifies MongoDB is accepting connections before dependent services start
+    healthcheck:
+      test: ["CMD", "mongosh", "--quiet", "--eval", "db.adminCommand('ping').ok"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 20s
     restart: unless-stopped
 
   # ==========================================
   # 4. DATABASE BACKUP SERVICE (Cron Job)
   # ==========================================
   dev-mongo-backup:
-    image: mongo:latest
+    image: mongo:8
     container_name: dev-time-tracker-backup
     depends_on:
-      - dev-mongo
+      # Prevents the first mongodump on boot from failing while dev-mongo is still initializing
+      dev-mongo:
+        condition: service_healthy
+    environment:
+      # Number of days to retain dev backup archives before automatic cleanup
+      - BACKUP_RETENTION_DAYS=${DEV_BACKUP_RETENTION_DAYS:-7}
     volumes:
-      # Saves the daily .gz backups to a physical folder on the host hard drive
-      - ./backups:/backups
-    entrypoint: >
-      /bin/bash -c "
+      # Saves the daily .gz backups to an isolated dev folder on the host hard drive
+      - "${DEV_BACKUP_DATA_DIR:-./backups/dev}:/backups"
+    # Uses a literal YAML block (|) so newlines and bash comments stay intact
+    entrypoint:
+      - /bin/bash
+      - -c
+      - |
         while true; do
-          echo 'Starting daily MongoDB backup...';
-          mongodump --uri='mongodb://dev-mongo:27017/time-tracker' --archive=/backups/dev-backup-$$(date +%Y-%m-%d_%H-%M).gz --gzip;
-          echo 'Backup complete. Sleeping for 24 hours.';
-          sleep 86400;
+          FILE="/backups/dev-backup-$$(date +%Y-%m-%d_%H-%M).gz"
+          echo "$$(date -Iseconds): Starting daily dev MongoDB backup..."
+          # Dumps a timestamped, gzip-compressed snapshot of the dev database
+          if mongodump --uri="mongodb://dev-mongo:27017/time-tracker" --archive="$$FILE" --gzip; then
+            echo "$$(date -Iseconds): Backup complete. Pruning backups older than $$BACKUP_RETENTION_DAYS days..."
+            # Deletes old dev archives so backups do not pile up
+            find /backups -type f -name "dev-backup-*.gz" -mtime +"$$BACKUP_RETENTION_DAYS" -delete
+          else
+            # Removes partial/corrupt archives if mongodump fails
+            echo "$$(date -Iseconds): Backup FAILED!" >&2
+            rm -f "$$FILE"
+          fi
+          echo "$$(date -Iseconds): Sleeping for 24 hours."
+          sleep 86400 # 24 hours in seconds
         done
-      "
-    restart: unless-stopped
+    restart: no
 
 # Declares the isolated volume used by the dev database
 volumes:
