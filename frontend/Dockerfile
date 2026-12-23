@@ -39,6 +39,7 @@ RUN npm run build --workspace=frontend
 # ==========================================
 FROM nginx:alpine AS prod
 # Copy the compiled static files from the builder stage into Nginx's public folder
+COPY frontend/nginx.conf /etc/nginx/conf.d/default.conf
 COPY --from=builder /app/frontend/dist /usr/share/nginx/html
 # Nginx runs on port 80 by default
 EXPOSE 80
