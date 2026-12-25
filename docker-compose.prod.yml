@@ -38,7 +38,9 @@ services:
       args:
         FRONTEND_PORT: ${FRONTEND_PORT:-5051}
         BACKEND_PORT: ${BACKEND_PORT:-5050}
-        VITE_API_BASE_URL: ${VITE_API_BASE_URL:-}
+        VITE_API_BASE_URL: ${VITE_API_BASE_URL:-/api}
+    environment:
+      - BACKEND_PORT=${BACKEND_PORT:-5050}
     ports:
       # Maps your chosen external port (e.g., 5051) to Nginx's internal port (80).
       # Nginx always listens on 80 natively, so the container port must remain 80.
